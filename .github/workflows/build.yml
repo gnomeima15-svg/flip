@@ -1,0 +1,1088 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Create FLIP App
+        run: |
+          npx create-expo-app@latest app --template blank --yes
+          cd app
+          npm i --no-save sharp || true
+          cat > icon.js << 'ICON'
+          const sharp = require('sharp');
+          const tile = '<rect x="232" y="232" width="560" height="560" rx="150" fill="#fff" fill-opacity="0.10" stroke="#fff" stroke-opacity="0.5" stroke-width="6"/><path d="M350 370 H674 V448 H434 V506 H626 V580 H434 V685 H350 Z" fill="#fff"/>';
+          const wrap = inner => '<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024">' + inner + '</svg>';
+          const full = wrap('<rect width="1024" height="1024" fill="#000"/><circle cx="330" cy="300" r="380" fill="#fff" opacity="0.10"/><circle cx="720" cy="760" r="300" fill="#fff" opacity="0.07"/>' + tile);
+          (async () => {
+            await sharp(Buffer.from(full)).png().toFile('assets/icon.png');
+            await sharp(Buffer.from(wrap(tile))).png().toFile('assets/adaptive-icon.png');
+          })();
+          ICON
+          node icon.js || echo "icon skipped"
+          npx expo install react-native-safe-area-context @expo/vector-icons @react-native-async-storage/async-storage expo-font expo-blur expo-linear-gradient expo-status-bar @expo-google-fonts/nunito @expo-google-fonts/jetbrains-mono react-native-webrtc @config-plugins/react-native-webrtc
+          node -e "
+            const fs = require('fs');
+            const j = require('./app.json');
+            j.expo.name = 'FLIP';
+            j.expo.slug = 'flip';
+            j.expo.userInterfaceStyle = 'dark';
+            j.expo.backgroundColor = '#000000';
+            j.expo.plugins = ['@config-plugins/react-native-webrtc'];
+            j.expo.android = {
+              package: 'com.flip.chat',
+              permissions: ['RECORD_AUDIO', 'MODIFY_AUDIO_SETTINGS', 'INTERNET'],
+              adaptiveIcon: {
+                foregroundImage: './assets/adaptive-icon.png',
+                backgroundColor: '#000000'
+              }
+            };
+            fs.writeFileSync('app.json', JSON.stringify(j, null, 2));
+          "
+          cat > App.js << 'EOF'
+          import React, { useState, useEffect, useRef } from 'react';
+          import {
+            View, Text, ScrollView, TextInput, StyleSheet, Pressable,
+            Vibration, Keyboard, Animated, Easing, ActivityIndicator, PermissionsAndroid, Platform
+          } from 'react-native';
+          import { BlurView, BlurTargetView } from 'expo-blur';
+          import { LinearGradient } from 'expo-linear-gradient';
+          import { StatusBar } from 'expo-status-bar';
+          import { MaterialCommunityIcons as MI } from '@expo/vector-icons';
+          import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
+          import AsyncStorage from '@react-native-async-storage/async-storage';
+          import { useFonts } from 'expo-font';
+          import * as NU from '@expo-google-fonts/nunito';
+          import * as JB from '@expo-google-fonts/jetbrains-mono';
+          import { RTCPeerConnection, RTCSessionDescription, RTCIceCandidate, mediaDevices } from 'react-native-webrtc';
+
+          const F = 'Nunito';
+          const M = 'Mono';
+          const DIM = 'rgba(255,255,255,0.52)';
+          const LN = 'rgba(255,255,255,0.16)';
+          const RIM = 'rgba(255,255,255,0.36)';
+
+          const SUPABASE_URL = 'https://rivxsboewttfsrygmtta.supabase.co';
+          const SUPABASE_KEY = 'sb_publishable_w4yMaTFnxLFBsAelVR1OHw_iv1vjTnq';
+
+          // Ultra-low-data Opus audio SDP shaping (~16kbps mono, DTX enabled, low CPU/battery)
+          function shapeLowDataSdp(sdp) {
+            return sdp
+              .replace(/a=fmtp:111 (.*)/g, 'a=fmtp:111 $1;maxaveragebitrate=16000;stereo=0;sprop-stereo=0;usedtx=1;cbr=0')
+              .replace(/(m=audio .*\r\n)/g, '$1b=AS:18\r\n');
+          }
+
+          async function sbReq(path, { method = 'GET', token = null, body = null } = {}) {
+            const headers = {
+              apikey: SUPABASE_KEY,
+              'Content-Type': 'application/json',
+            };
+            if (token) headers.Authorization = 'Bearer ' + token;
+            if (method === 'POST' || method === 'PATCH') headers.Prefer = 'return=representation';
+            const res = await fetch(SUPABASE_URL + path, {
+              method,
+              headers,
+              body: body ? JSON.stringify(body) : undefined,
+            });
+            const raw = await res.text();
+            let parsed = null;
+            try { parsed = raw ? JSON.parse(raw) : null; } catch (_) {}
+            if (!res.ok) {
+              const msg = (parsed && (parsed.msg || parsed.message || parsed.error_description)) || ('HTTP ' + res.status);
+              throw new Error(msg);
+            }
+            return parsed;
+          }
+
+          async function authUser(isSignup, email, password, username) {
+            const endpoint = isSignup ? '/auth/v1/signup' : '/auth/v1/token?grant_type=password';
+            const data = await sbReq(endpoint, { method: 'POST', body: { email, password } });
+            const token = data && data.access_token;
+            if (!token) throw new Error('Disable email confirm in Supabase');
+            const userId = data.user.id;
+
+            let handle = username;
+            if (isSignup) {
+              if (!handle || handle.length < 2) throw new Error('Min 2 chars');
+              await sbReq('/rest/v1/profiles', {
+                method: 'POST',
+                token,
+                body: { id: userId, username: handle },
+              });
+            } else {
+              const rows = await sbReq(`/rest/v1/profiles?id=eq.${userId}&select=username`, { token });
+              if (Array.isArray(rows) && rows[0] && rows[0].username) {
+                handle = rows[0].username;
+              } else {
+                handle = email.split('@')[0].toLowerCase().replace(/[^a-z0-9_]/g, '') || 'user';
+              }
+            }
+            return { token, userId, email, username: handle };
+          }
+
+          // Every text sits inside a rounded pill/card—never floating bare
+          const T = ({ style, ...p }) => <Text {...p} style={[{ color: '#fff', fontFamily: F }, style]} />;
+          const PillText = ({ text, icon, style, textStyle, mono = false }) => (
+            <View style={[g.textPill, style]}>
+              {icon ? <MI name={icon} size={13} color={DIM} /> : null}
+              <Text numberOfLines={1} style={[g.textPillTx, mono && { fontFamily: M }, textStyle]}>{text}</Text>
+            </View>
+          );
+
+          const Sheen = () => (
+            <LinearGradient
+              pointerEvents="none"
+              colors={['rgba(255,255,255,0.16)', 'rgba(255,255,255,0.02)']}
+              start={{ x: 0, y: 0 }}
+              end={{ x: 1, y: 1 }}
+              style={StyleSheet.absoluteFill}
+            />
+          );
+
+          const Glass = ({ style, children }) => (
+            <View style={[g.glass, style]}>
+              <Sheen />
+              {children}
+            </View>
+          );
+
+          const Squish = ({ onPress, style, children }) => {
+            const sc = useRef(new Animated.Value(1)).current;
+            const to = v => Animated.spring(sc, { toValue: v, useNativeDriver: true, speed: 50, bounciness: 10 }).start();
+            return (
+              <Pressable onPress={onPress} onPressIn={() => to(0.9)} onPressOut={() => to(1)}>
+                <Animated.View style={[style, { transform: [{ scale: sc }] }]}>{children}</Animated.View>
+              </Pressable>
+            );
+          };
+
+          const Pop = ({ i = 0, style, children }) => {
+            const v = useRef(new Animated.Value(0)).current;
+            useEffect(() => {
+              Animated.spring(v, {
+                toValue: 1,
+                delay: Math.min(i * 35, 420),
+                useNativeDriver: true,
+                speed: 14,
+                bounciness: 11,
+              }).start();
+            }, []);
+            return (
+              <Animated.View style={[style, {
+                opacity: v.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0, 1, 1], extrapolate: 'clamp' }),
+                transform: [{ scale: v.interpolate({ inputRange: [0, 1], outputRange: [0.93, 1] }) }],
+              }]}>
+                {children}
+              </Animated.View>
+            );
+          };
+
+          const Orb = ({ x, y, r, d }) => {
+            const a = useRef(new Animated.Value(0)).current;
+            useEffect(() => {
+              Animated.loop(Animated.sequence([
+                Animated.timing(a, { toValue: 1, duration: d, easing: Easing.inOut(Easing.sin), useNativeDriver: true }),
+                Animated.timing(a, { toValue: 0, duration: d, easing: Easing.inOut(Easing.sin), useNativeDriver: true }),
+              ])).start();
+            }, []);
+            return (
+              <Animated.View pointerEvents="none" style={{
+                position: 'absolute', left: x - r, top: y - r, width: r * 2, height: r * 2,
+                transform: [
+                  { translateX: a.interpolate({ inputRange: [0, 1], outputRange: [-32, 32] }) },
+                  { translateY: a.interpolate({ inputRange: [0, 1], outputRange: [24, -24] }) },
+                ],
+              }}>
+                {[1, 0.8, 0.6, 0.42, 0.25].map((k, i) => (
+                  <View key={i} style={{
+                    position: 'absolute',
+                    left: r - r * k,
+                    top: r - r * k,
+                    width: 2 * r * k,
+                    height: 2 * r * k,
+                    borderRadius: r * k,
+                    backgroundColor: 'rgba(255,255,255,0.03)',
+                  }} />
+                ))}
+              </Animated.View>
+            );
+          };
+
+          const Bg = () => (
+            <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+              <Orb x={60} y={170} r={230} d={7500} />
+              <Orb x={340} y={560} r={270} d={9500} />
+              <Orb x={110} y={950} r={250} d={8500} />
+            </View>
+          );
+
+          function AuthView({ onAuth }) {
+            const [isSignup, setIsSignup] = useState(false);
+            const [username, setUsername] = useState('');
+            const [email, setEmail] = useState('');
+            const [password, setPassword] = useState('');
+            const [busy, setBusy] = useState(false);
+            const [err, setErr] = useState('');
+
+            const submit = async () => {
+              if (busy) return;
+              setBusy(true);
+              setErr('');
+              try {
+                const clean = username.trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+                const sess = await authUser(isSignup, email.trim(), password, clean);
+                await AsyncStorage.setItem('flip.session', JSON.stringify(sess));
+                onAuth(sess);
+              } catch (e) {
+                setErr(e.message || 'Error');
+              } finally {
+                setBusy(false);
+              }
+            };
+
+            return (
+              <View style={g.authWrap}>
+                <View style={g.brandPillWrap}>
+                  <Glass style={g.brandPill}>
+                    <MI name="flash" size={22} color="#fff" />
+                    <T style={g.h1}>FLIP</T>
+                  </Glass>
+                </View>
+
+                <Glass style={g.authCard}>
+                  <View style={g.segRow}>
+                    <Pressable onPress={() => { setIsSignup(false); setErr(''); }} style={[g.segBtn, !isSignup && g.segOn]}>
+                      <MI name="login" size={20} color={!isSignup ? '#000' : DIM} />
+                    </Pressable>
+                    <Pressable onPress={() => { setIsSignup(true); setErr(''); }} style={[g.segBtn, isSignup && g.segOn]}>
+                      <MI name="account-plus-outline" size={20} color={isSignup ? '#000' : DIM} />
+                    </Pressable>
+                  </View>
+
+                  {isSignup && (
+                    <View style={g.field}>
+                      <MI name="at" size={19} color={DIM} />
+                      <TextInput
+                        value={username}
+                        onChangeText={setUsername}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        placeholder="username"
+                        placeholderTextColor={DIM}
+                        style={g.fin}
+                      />
+                    </View>
+                  )}
+
+                  <View style={g.field}>
+                    <MI name="email-outline" size={19} color={DIM} />
+                    <TextInput
+                      value={email}
+                      onChangeText={setEmail}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      keyboardType="email-address"
+                      placeholder="email"
+                      placeholderTextColor={DIM}
+                      style={g.fin}
+                    />
+                  </View>
+
+                  <View style={g.field}>
+                    <MI name="lock-outline" size={19} color={DIM} />
+                    <TextInput
+                      value={password}
+                      onChangeText={setPassword}
+                      secureTextEntry
+                      placeholder="password"
+                      placeholderTextColor={DIM}
+                      style={g.fin}
+                    />
+                  </View>
+
+                  <Squish onPress={submit} style={g.goBtn}>
+                    {busy
+                      ? <ActivityIndicator color="#000" />
+                      : <MI name="arrow-right" size={24} color="#000" />}
+                  </Squish>
+
+                  {!!err && <PillText text={err} icon="alert-circle-outline" style={{ alignSelf: 'center', borderColor: 'rgba(255,107,122,0.5)' }} textStyle={{ color: '#ff6b7a' }} />}
+                </Glass>
+              </View>
+            );
+          }
+
+          // Bottom Dock: Left pill (Chats, Status, Calls) + Right detached circle (Profile -> Settings on scroll)
+          const LEFT_TABS = [
+            { label: 'Chats', ic: 'message-outline', aic: 'message' },
+            { label: 'Status', ic: 'motion-play-outline', aic: 'motion-play' },
+            { label: 'Calls', ic: 'phone-outline', aic: 'phone' },
+          ];
+
+          const BottomDock = ({ tab, go, isSettingsMode, tgt, bottom, hide }) => {
+            const [pw, setPw] = useState(0);
+            const x = useRef(new Animated.Value(0)).current;
+            const iw = pw ? (pw - 12) / 3 : 0;
+
+            useEffect(() => {
+              if (tab < 3) {
+                Animated.spring(x, { toValue: tab * iw, useNativeDriver: true, speed: 14, bounciness: 12 }).start();
+              }
+            }, [tab, iw]);
+
+            const profileActive = tab === 3;
+            const circleIcon = isSettingsMode
+              ? (profileActive ? 'cog' : 'cog-outline')
+              : (profileActive ? 'account-circle' : 'account-circle-outline');
+
+            return (
+              <Animated.View style={[g.dockRow, { bottom, transform: [{ translateY: hide.interpolate({ inputRange: [0, 1], outputRange: [0, 160] }) }] }]}>
+                {/* Left Rectangular Floating Glass Pill */}
+                <BlurView blurTarget={tgt} blurMethod="dimezisBlurView" experimentalBlurMethod="dimezisBlurView" intensity={65} tint="dark" style={g.dockPill}>
+                  <Sheen />
+                  <View style={g.dockInner} onLayout={e => setPw(e.nativeEvent.layout.width)}>
+                    {tab < 3 && iw > 0 && (
+                      <Animated.View style={[g.activeHighlight, { width: iw, transform: [{ translateX: x }] }]} />
+                    )}
+                    {LEFT_TABS.map((t, k) => {
+                      const active = tab === k;
+                      return (
+                        <Pressable key={k} onPress={() => go(k)} style={g.dockItem}>
+                          <MI name={active ? t.aic : t.ic} size={23} color={active ? '#fff' : DIM} />
+                          {active && <Text style={g.dockLbl}>{t.label}</Text>}
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </BlurView>
+
+                {/* Right Detached Circle (Profile -> Settings when scrolled) */}
+                <Squish onPress={() => go(3)}>
+                  <BlurView
+                    blurTarget={tgt}
+                    blurMethod="dimezisBlurView"
+                    experimentalBlurMethod="dimezisBlurView"
+                    intensity={65}
+                    tint="dark"
+                    style={[g.dockCircle, profileActive && g.dockCircleOn]}
+                  >
+                    <Sheen />
+                    <MI name={circleIcon} size={24} color={profileActive ? '#fff' : DIM} />
+                    {profileActive && <Text style={g.dockLbl}>{isSettingsMode ? 'Settings' : 'Profile'}</Text>}
+                  </BlurView>
+                </Squish>
+              </Animated.View>
+            );
+          };
+
+          function MainShell({ sess, onLogout }) {
+            const ins = useSafeAreaInsets();
+            const tgt = useRef(null);
+            const scrollRef = useRef(null);
+            const pcRef = useRef(null);
+            const localStreamRef = useRef(null);
+            const activeCallIdRef = useRef(null);
+            const callStartRef = useRef(0);
+
+            const hide = useRef(new Animated.Value(0)).current;
+            const [tab, setTab] = useState(0);
+            const [isSettingsMode, setIsSettingsMode] = useState(false);
+
+            const [msgs, setMsgs] = useState([]);
+            const [statuses, setStatuses] = useState([]);
+            const [people, setPeople] = useState([]);
+            const [draft, setDraft] = useState('');
+            const [statusDraft, setStatusDraft] = useState('');
+            const [viewingStatus, setViewingStatus] = useState(null);
+
+            // P2P Call State
+            const [callState, setCallState] = useState(null); // { peer, role: 'out'|'in'|'live', callId, sec }
+            const [muted, setMuted] = useState(false);
+            const [lowDataMode, setLowDataMode] = useState(true);
+
+            const parseTaggedRows = (rows) => {
+              const chatItems = [];
+              const statusItems = [];
+              (rows || []).forEach(r => {
+                if (typeof r.content === 'string' && r.content.startsWith('::STATUS::')) {
+                  statusItems.push({ ...r, cleanText: r.content.replace('::STATUS::', '') });
+                } else if (typeof r.content === 'string' && r.content.startsWith('::CALL_SIG::')) {
+                  // handled by signaling poller
+                } else if (typeof r.content === 'string' && r.content.startsWith('::CALL_LOG::')) {
+                  chatItems.push({ ...r, isCallLog: true, cleanText: r.content.replace('::CALL_LOG::', '') });
+                } else {
+                  chatItems.push({ ...r, isCallLog: false, cleanText: r.content });
+                }
+              });
+              setMsgs(chatItems);
+              setStatuses(statusItems.slice(-25).reverse());
+            };
+
+            const loadFeed = async () => {
+              try {
+                const rows = await sbReq('/rest/v1/messages?select=*&order=created_at.asc&limit=200', { token: sess.token });
+                if (Array.isArray(rows)) {
+                  parseTaggedRows(rows);
+                  checkIncomingSignal(rows);
+                }
+              } catch (_) {}
+            };
+
+            const loadPeople = async () => {
+              try {
+                const rows = await sbReq('/rest/v1/profiles?select=id,username&order=created_at.asc', { token: sess.token });
+                if (Array.isArray(rows)) setPeople(rows.filter(p => p.id !== sess.userId));
+              } catch (_) {}
+            };
+
+            useEffect(() => {
+              const a = Keyboard.addListener('keyboardDidShow', () => Animated.timing(hide, { toValue: 1, duration: 200, useNativeDriver: true }).start());
+              const b = Keyboard.addListener('keyboardDidHide', () => Animated.timing(hide, { toValue: 0, duration: 240, useNativeDriver: true }).start());
+              return () => { a.remove(); b.remove(); };
+            }, []);
+
+            useEffect(() => {
+              loadFeed();
+              loadPeople();
+              const id = setInterval(loadFeed, 2000);
+              return () => clearInterval(id);
+            }, [sess.token]);
+
+            useEffect(() => {
+              if (!callState || callState.role !== 'live') return;
+              const t = setInterval(() => {
+                setCallState(prev => prev ? { ...prev, sec: Math.floor((Date.now() - callStartRef.current) / 1000) } : null);
+              }, 1000);
+              return () => clearInterval(t);
+            }, [callState && callState.role]);
+
+            // Raw WebRTC P2P Call (Low-Data 16kbps Opus + Battery-Safe Audio-Only)
+            const cleanupRtc = () => {
+              try {
+                if (localStreamRef.current) {
+                  localStreamRef.current.getTracks().forEach(t => t.stop());
+                  localStreamRef.current = null;
+                }
+                if (pcRef.current) {
+                  pcRef.current.close();
+                  pcRef.current = null;
+                }
+              } catch (_) {}
+            };
+
+            const ensureMic = async () => {
+              if (Platform.OS === 'android') {
+                await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
+              }
+              const stream = await mediaDevices.getUserMedia({
+                audio: {
+                  echoCancellation: true,
+                  noiseSuppression: true,
+                  autoGainControl: true,
+                  channelCount: 1,
+                  sampleRate: lowDataMode ? 16000 : 24000,
+                },
+                video: false,
+              });
+              localStreamRef.current = stream;
+              return stream;
+            };
+
+            const createPeer = (callId, peerName) => {
+              const pc = new RTCPeerConnection({
+                iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+              });
+              pc.onicecandidate = async (ev) => {
+                if (ev.candidate) {
+                  await sbReq('/rest/v1/messages', {
+                    method: 'POST',
+                    token: sess.token,
+                    body: {
+                      user_id: sess.userId,
+                      username: sess.username,
+                      content: '::CALL_SIG::' + JSON.stringify({
+                        callId,
+                        to: peerName,
+                        from: sess.username,
+                        kind: 'ice',
+                        candidate: ev.candidate,
+                      }),
+                    },
+                  }).catch(() => {});
+                }
+              };
+              pc.onconnectionstatechange = () => {
+                if (pc.connectionState === 'connected') {
+                  callStartRef.current = Date.now();
+                  setCallState({ peer: peerName, role: 'live', callId, sec: 0 });
+                } else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
+                  endCall(false);
+                }
+              };
+              pcRef.current = pc;
+              return pc;
+            };
+
+            const startCall = async (peerName) => {
+              try {
+                Vibration.vibrate(15);
+                const callId = sess.username + '_' + Date.now();
+                activeCallIdRef.current = callId;
+                setCallState({ peer: peerName, role: 'out', callId, sec: 0 });
+
+                // Log call initiation in Supabase
+                await sbReq('/rest/v1/messages', {
+                  method: 'POST',
+                  token: sess.token,
+                  body: {
+                    user_id: sess.userId,
+                    username: sess.username,
+                    content: `::CALL_LOG::@${sess.username} called @${peerName}`,
+                  },
+                });
+
+                const stream = await ensureMic();
+                const pc = createPeer(callId, peerName);
+                stream.getTracks().forEach(tr => pc.addTrack(tr, stream));
+
+                const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: false });
+                const shapedSdp = lowDataMode ? shapeLowDataSdp(offer.sdp) : offer.sdp;
+                await pc.setLocalDescription({ type: 'offer', sdp: shapedSdp });
+
+                await sbReq('/rest/v1/messages', {
+                  method: 'POST',
+                  token: sess.token,
+                  body: {
+                    user_id: sess.userId,
+                    username: sess.username,
+                    content: '::CALL_SIG::' + JSON.stringify({
+                      callId,
+                      to: peerName,
+                      from: sess.username,
+                      kind: 'offer',
+                      sdp: shapedSdp,
+                    }),
+                  },
+                });
+                loadFeed();
+              } catch (_) {
+                cleanupRtc();
+                setCallState(null);
+              }
+            };
+
+            const checkIncomingSignal = async (rows) => {
+              const recent = rows.slice(-20);
+              for (const r of recent) {
+                if (typeof r.content !== 'string' || !r.content.startsWith('::CALL_SIG::')) continue;
+                let sig = null;
+                try { sig = JSON.parse(r.content.replace('::CALL_SIG::', '')); } catch (_) {}
+                if (!sig || sig.to !== sess.username) continue;
+
+                const ageMs = Date.now() - new Date(r.created_at).getTime();
+                if (ageMs > 25000) continue;
+
+                if (sig.kind === 'offer' && !activeCallIdRef.current) {
+                  activeCallIdRef.current = sig.callId;
+                  Vibration.vibrate([0, 120, 80, 120]);
+                  setCallState({ peer: sig.from, role: 'in', callId: sig.callId, offerSdp: sig.sdp, sec: 0 });
+                } else if (sig.kind === 'answer' && activeCallIdRef.current === sig.callId && pcRef.current) {
+                  if (!pcRef.current.remoteDescription) {
+                    await pcRef.current.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: sig.sdp })).catch(() => {});
+                  }
+                } else if (sig.kind === 'ice' && activeCallIdRef.current === sig.callId && pcRef.current && sig.candidate) {
+                  await pcRef.current.addIceCandidate(new RTCIceCandidate(sig.candidate)).catch(() => {});
+                } else if (sig.kind === 'bye' && activeCallIdRef.current === sig.callId) {
+                  endCall(false);
+                }
+              }
+            };
+
+            const acceptCall = async () => {
+              if (!callState || !callState.offerSdp) return;
+              try {
+                const stream = await ensureMic();
+                const pc = createPeer(callState.callId, callState.peer);
+                stream.getTracks().forEach(tr => pc.addTrack(tr, stream));
+                await pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: callState.offerSdp }));
+                const ans = await pc.createAnswer();
+                const shaped = lowDataMode ? shapeLowDataSdp(ans.sdp) : ans.sdp;
+                await pc.setLocalDescription({ type: 'answer', sdp: shaped });
+
+                await sbReq('/rest/v1/messages', {
+                  method: 'POST',
+                  token: sess.token,
+                  body: {
+                    user_id: sess.userId,
+                    username: sess.username,
+                    content: '::CALL_SIG::' + JSON.stringify({
+                      callId: callState.callId,
+                      to: callState.peer,
+                      from: sess.username,
+                      kind: 'answer',
+                      sdp: shaped,
+                    }),
+                  },
+                });
+                callStartRef.current = Date.now();
+                setCallState({ ...callState, role: 'live', sec: 0 });
+              } catch (_) {
+                endCall(true);
+              }
+            };
+
+            const endCall = async (notify = true) => {
+              const cur = callState;
+              cleanupRtc();
+              activeCallIdRef.current = null;
+              setCallState(null);
+              setMuted(false);
+              if (notify && cur) {
+                await sbReq('/rest/v1/messages', {
+                  method: 'POST',
+                  token: sess.token,
+                  body: {
+                    user_id: sess.userId,
+                    username: sess.username,
+                    content: '::CALL_SIG::' + JSON.stringify({
+                      callId: cur.callId,
+                      to: cur.peer,
+                      from: sess.username,
+                      kind: 'bye',
+                    }),
+                  },
+                }).catch(() => {});
+                if (cur.sec > 0) {
+                  await sbReq('/rest/v1/messages', {
+                    method: 'POST',
+                    token: sess.token,
+                    body: {
+                      user_id: sess.userId,
+                      username: sess.username,
+                      content: `::CALL_LOG::@${sess.username} • @${cur.peer} (${cur.sec}s)`,
+                    },
+                  }).catch(() => {});
+                }
+                loadFeed();
+              }
+            };
+
+            const toggleMute = () => {
+              if (!localStreamRef.current) return;
+              const next = !muted;
+              localStreamRef.current.getAudioTracks().forEach(t => { t.enabled = !next; });
+              setMuted(next);
+            };
+
+            const sendMsg = async () => {
+              const text = draft.trim();
+              if (!text) return;
+              setDraft('');
+              Vibration.vibrate(10);
+              try {
+                await sbReq('/rest/v1/messages', {
+                  method: 'POST',
+                  token: sess.token,
+                  body: { user_id: sess.userId, username: sess.username, content: text },
+                });
+                await loadFeed();
+                setTimeout(() => scrollRef.current && scrollRef.current.scrollToEnd({ animated: true }), 80);
+              } catch (_) {}
+            };
+
+            const postStatus = async () => {
+              const text = statusDraft.trim();
+              if (!text) return;
+              setStatusDraft('');
+              Vibration.vibrate(10);
+              try {
+                await sbReq('/rest/v1/messages', {
+                  method: 'POST',
+                  token: sess.token,
+                  body: { user_id: sess.userId, username: sess.username, content: '::STATUS::' + text },
+                });
+                await loadFeed();
+              } catch (_) {}
+            };
+
+            const go = k => {
+              if (k !== tab) Vibration.vibrate(8);
+              if (k !== 3) setIsSettingsMode(false);
+              setTab(k);
+            };
+
+            const Tgt = BlurTargetView || View;
+            const navB = ins.bottom + 12;
+            const callLogs = msgs.filter(m => m.isCallLog);
+
+            return (
+              <View style={{ flex: 1, backgroundColor: '#000' }}>
+                <StatusBar style="light" />
+                <Tgt ref={tgt} style={StyleSheet.absoluteFill}>
+                  <Bg />
+
+                  {/* Top Floating Pill Bar */}
+                  <View style={[g.topBar, { paddingTop: ins.top + 10 }]}>
+                    <Glass style={g.brandPill}>
+                      <MI name="flash" size={20} color="#fff" />
+                      <T style={g.topTitle}>FLIP</T>
+                      <View style={g.dot} />
+                    </Glass>
+
+                    <Glass style={g.topCluster}>
+                      <Squish onPress={() => { Vibration.vibrate(8); loadFeed(); loadPeople(); }} style={g.miniIcon}>
+                        <MI name="refresh" size={19} color="#fff" />
+                      </Squish>
+                      <Squish onPress={() => go(1)} style={g.miniIcon}>
+                        <MI name="motion-play-outline" size={19} color="#fff" />
+                      </Squish>
+                    </Glass>
+                  </View>
+
+                  {/* Active P2P Call Overlay Pill */}
+                  {callState && (
+                    <View style={{ paddingHorizontal: 16, marginBottom: 8 }}>
+                      <Glass style={g.callBanner}>
+                        <View style={g.callLeft}>
+                          <View style={g.av}><T style={g.avT}>{callState.peer.slice(0, 1).toUpperCase()}</T></View>
+                          <View style={{ gap: 4 }}>
+                            <PillText text={'@' + callState.peer} />
+                            <PillText
+                              mono
+                              icon="waveform"
+                              text={callState.role === 'live' ? `${callState.sec}s • 16kbps` : callState.role === 'in' ? 'incoming' : 'ringing'}
+                            />
+                          </View>
+                        </View>
+                        <View style={{ flexDirection: 'row', gap: 8 }}>
+                          {callState.role === 'in' && (
+                            <Squish onPress={acceptCall} style={[g.roundAction, { backgroundColor: '#fff' }]}>
+                              <MI name="phone" size={20} color="#000" />
+                            </Squish>
+                          )}
+                          {callState.role === 'live' && (
+                            <Squish onPress={toggleMute} style={g.roundAction}>
+                              <MI name={muted ? 'microphone-off' : 'microphone'} size={20} color="#fff" />
+                            </Squish>
+                          )}
+                          <Squish onPress={() => endCall(true)} style={[g.roundAction, { backgroundColor: 'rgba(255,92,108,0.28)', borderColor: 'rgba(255,92,108,0.6)' }]}>
+                            <MI name="phone-hangup" size={20} color="#ff6b7a" />
+                          </Squish>
+                        </View>
+                      </Glass>
+                    </View>
+                  )}
+
+                  {/* TAB 0: CHATS (with inline Status strip at top) */}
+                  {tab === 0 && (
+                    <View style={{ flex: 1 }}>
+                      {/* Status Strip inside Chats */}
+                      <View style={{ paddingLeft: 16, marginBottom: 8 }}>
+                        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingRight: 16 }}>
+                          <Squish onPress={() => go(1)}>
+                            <Glass style={g.storyPill}>
+                              <View style={g.storyRing}><MI name="plus" size={16} color="#fff" /></View>
+                              <PillText text="Status" />
+                            </Glass>
+                          </Squish>
+                          {statuses.map((st, idx) => (
+                            <Squish key={st.id || idx} onPress={() => setViewingStatus(st)}>
+                              <Glass style={g.storyPill}>
+                                <View style={g.storyRing}><T style={{ fontSize: 12 }}>{st.username.slice(0, 1).toUpperCase()}</T></View>
+                                <PillText text={'@' + st.username} />
+                              </Glass>
+                            </Squish>
+                          ))}
+                        </ScrollView>
+                      </View>
+
+                      {/* Status Viewer Modal Card */}
+                      {viewingStatus && (
+                        <View style={{ paddingHorizontal: 16, marginBottom: 8 }}>
+                          <Glass style={g.statusViewer}>
+                            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                              <PillText text={'@' + viewingStatus.username} icon="motion-play" />
+                              <Squish onPress={() => setViewingStatus(null)} style={g.miniIcon}>
+                                <MI name="close" size={18} color="#fff" />
+                              </Squish>
+                            </View>
+                            <View style={g.msgPillBody}>
+                              <T style={g.msgText}>{viewingStatus.cleanText}</T>
+                            </View>
+                          </Glass>
+                        </View>
+                      )}
+
+                      {/* Messages List */}
+                      <ScrollView
+                        ref={scrollRef}
+                        showsVerticalScrollIndicator={false}
+                        keyboardShouldPersistTaps="handled"
+                        contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 175, paddingTop: 4, gap: 8 }}
+                      >
+                        {msgs.map((m, idx) => {
+                          if (m.isCallLog) {
+                            return (
+                              <Pop key={m.id || idx} i={idx} style={{ alignSelf: 'center' }}>
+                                <PillText text={m.cleanText} icon="phone-outgoing" mono />
+                              </Pop>
+                            );
+                          }
+                          const mine = m.user_id === sess.userId;
+                          return (
+                            <Pop key={m.id || idx} i={idx} style={{ alignSelf: mine ? 'flex-end' : 'flex-start', maxWidth: '82%' }}>
+                              <View style={[g.bubble, mine && g.mine]}>
+                                <PillText text={'@' + m.username} style={{ alignSelf: mine ? 'flex-end' : 'flex-start', marginBottom: 5 }} />
+                                <View style={g.msgPillBody}>
+                                  <T style={g.msgText}>{m.cleanText}</T>
+                                </View>
+                              </View>
+                            </Pop>
+                          );
+                        })}
+                      </ScrollView>
+
+                      {/* Floating Pill Composer */}
+                      <Animated.View style={[g.compWrap, { bottom: navB + 78, transform: [{ translateY: hide.interpolate({ inputRange: [0, 1], outputRange: [0, 140] }) }] }]}>
+                        <Glass style={g.comp}>
+                          <TextInput
+                            value={draft}
+                            onChangeText={setDraft}
+                            placeholder="..."
+                            placeholderTextColor={DIM}
+                            style={g.compIn}
+                            returnKeyType="send"
+                            onSubmitEditing={sendMsg}
+                          />
+                          <Squish onPress={sendMsg} style={g.sendBtn}>
+                            <MI name="send" size={19} color="#000" />
+                          </Squish>
+                        </Glass>
+                      </Animated.View>
+                    </View>
+                  )}
+
+                  {/* TAB 1: STATUS */}
+                  {tab === 1 && (
+                    <View style={{ flex: 1, paddingHorizontal: 16 }}>
+                      <Glass style={[g.comp, { marginBottom: 12 }]}>
+                        <TextInput
+                          value={statusDraft}
+                          onChangeText={setStatusDraft}
+                          placeholder="..."
+                          placeholderTextColor={DIM}
+                          style={g.compIn}
+                          returnKeyType="send"
+                          onSubmitEditing={postStatus}
+                        />
+                        <Squish onPress={postStatus} style={g.sendBtn}>
+                          <MI name="plus" size={21} color="#000" />
+                        </Squish>
+                      </Glass>
+
+                      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: navB + 96, gap: 10 }}>
+                        {statuses.map((st, idx) => (
+                          <Pop key={st.id || idx} i={idx}>
+                            <Glass style={g.statusCard}>
+                              <PillText text={'@' + st.username} icon="motion-play-outline" style={{ alignSelf: 'flex-start' }} />
+                              <View style={g.msgPillBody}>
+                                <T style={g.msgText}>{st.cleanText}</T>
+                              </View>
+                            </Glass>
+                          </Pop>
+                        ))}
+                      </ScrollView>
+                    </View>
+                  )}
+
+                  {/* TAB 2: CALLS (Raw P2P Dialer + Call Logs) */}
+                  {tab === 2 && (
+                    <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: navB + 96, gap: 10 }}>
+                      {people.map((p, idx) => (
+                        <Pop key={p.id || idx} i={idx}>
+                          <Glass style={g.personCard}>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                              <View style={g.av}><T style={g.avT}>{p.username.slice(0, 1).toUpperCase()}</T></View>
+                              <PillText text={'@' + p.username} />
+                            </View>
+                            <Squish onPress={() => startCall(p.username)} style={g.callDialBtn}>
+                              <MI name="phone" size={19} color="#000" />
+                            </Squish>
+                          </Glass>
+                        </Pop>
+                      ))}
+
+                      {callLogs.slice().reverse().map((c, idx) => (
+                        <Pop key={c.id || idx} i={idx + people.length}>
+                          <Glass style={g.logCard}>
+                            <MI name="phone-check-outline" size={18} color={DIM} />
+                            <PillText text={c.cleanText} mono />
+                          </Glass>
+                        </Pop>
+                      ))}
+                    </ScrollView>
+                  )}
+
+                  {/* TAB 3: PROFILE -> SETTINGS ON SCROLL */}
+                  {tab === 3 && (
+                    <ScrollView
+                      showsVerticalScrollIndicator={false}
+                      scrollEventThrottle={16}
+                      onScroll={e => setIsSettingsMode(e.nativeEvent.contentOffset.y > 40)}
+                      contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: navB + 110, gap: 12 }}
+                    >
+                      <Glass style={g.profCard}>
+                        <View style={[g.av, { width: 68, height: 68, borderRadius: 34 }]}>
+                          <T style={{ fontSize: 26 }}>{sess.username.slice(0, 1).toUpperCase()}</T>
+                        </View>
+                        <PillText text={'@' + sess.username} />
+                        <PillText text={sess.email} mono />
+                      </Glass>
+
+                      {/* Settings Section (Scrolling here morphs bottom-right circle icon to Settings) */}
+                      <Glass style={g.settingCard}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                          <MI name="leaf" size={20} color="#fff" />
+                          <PillText text="16kbps P2P" mono />
+                        </View>
+                        <Squish onPress={() => setLowDataMode(!lowDataMode)} style={[g.togglePill, lowDataMode && g.toggleOn]}>
+                          <MI name={lowDataMode ? 'check' : 'close'} size={18} color={lowDataMode ? '#000' : '#fff'} />
+                        </Squish>
+                      </Glass>
+
+                      <Glass style={g.settingCard}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                          <MI name="logout" size={20} color="#fff" />
+                          <PillText text="Sign Out" />
+                        </View>
+                        <Squish
+                          onPress={async () => {
+                            await AsyncStorage.removeItem('flip.session');
+                            onLogout();
+                          }}
+                          style={g.roundAction}
+                        >
+                          <MI name="arrow-right" size={19} color="#fff" />
+                        </Squish>
+                      </Glass>
+
+                      <View style={{ height: 140 }} />
+                    </ScrollView>
+                  )}
+                </Tgt>
+
+                {/* Bottom Floating Pill + Detached Profile/Settings Circle */}
+                <BottomDock
+                  tab={tab}
+                  go={go}
+                  isSettingsMode={isSettingsMode}
+                  tgt={BlurTargetView ? tgt : undefined}
+                  bottom={navB}
+                  hide={hide}
+                />
+              </View>
+            );
+          }
+
+          export default function App() {
+            const [fl, fe] = useFonts({ Nunito: NU.Nunito_800ExtraBold, Mono: JB.JetBrainsMono_700Bold });
+            const [sess, setSess] = useState(null);
+            const [booted, setBooted] = useState(false);
+
+            useEffect(() => {
+              (async () => {
+                try {
+                  const saved = await AsyncStorage.getItem('flip.session');
+                  if (saved) setSess(JSON.parse(saved));
+                } catch (_) {}
+                setBooted(true);
+              })();
+            }, []);
+
+            if ((!fl && !fe) || !booted) return null;
+            return (
+              <SafeAreaProvider>
+                {sess ? <MainShell sess={sess} onLogout={() => setSess(null)} /> : <AuthView onAuth={setSess} />}
+              </SafeAreaProvider>
+            );
+          }
+
+          const g = StyleSheet.create({
+            glass: { borderRadius: 28, overflow: 'hidden', borderWidth: 1, borderColor: LN, borderTopColor: RIM, backgroundColor: 'rgba(255,255,255,0.05)' },
+            textPill: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 11, paddingVertical: 4, borderRadius: 99, backgroundColor: 'rgba(255,255,255,0.08)', borderWidth: 1, borderColor: LN },
+            textPillTx: { color: '#fff', fontFamily: F, fontSize: 12 },
+            topBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingBottom: 10 },
+            brandPillWrap: { alignItems: 'center' },
+            brandPill: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 16, height: 44, borderRadius: 22 },
+            topCluster: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 8, height: 44, borderRadius: 22 },
+            miniIcon: { width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(255,255,255,0.07)' },
+            h1: { fontSize: 24, letterSpacing: 2 },
+            topTitle: { fontSize: 18, letterSpacing: 2 },
+            dot: { width: 7, height: 7, borderRadius: 4, backgroundColor: '#fff' },
+            authWrap: { flex: 1, justifyContent: 'center', padding: 20, gap: 20 },
+            authCard: { padding: 20, gap: 14 },
+            segRow: { flexDirection: 'row', gap: 6, padding: 4, borderRadius: 99, backgroundColor: 'rgba(255,255,255,0.05)', borderWidth: 1, borderColor: LN },
+            segBtn: { flex: 1, height: 40, borderRadius: 99, alignItems: 'center', justifyContent: 'center' },
+            segOn: { backgroundColor: '#fff' },
+            field: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 16, borderRadius: 22, borderWidth: 1, borderColor: LN, backgroundColor: 'rgba(255,255,255,0.05)' },
+            fin: { flex: 1, color: '#fff', fontFamily: M, fontSize: 14, paddingVertical: 13 },
+            goBtn: { height: 50, borderRadius: 25, backgroundColor: '#fff', alignItems: 'center', justifyContent: 'center', marginTop: 4 },
+            storyPill: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 10, paddingVertical: 7, borderRadius: 99 },
+            storyRing: { width: 28, height: 28, borderRadius: 14, borderWidth: 1.5, borderColor: '#fff', backgroundColor: 'rgba(255,255,255,0.12)', alignItems: 'center', justifyContent: 'center' },
+            statusViewer: { padding: 14, gap: 10 },
+            statusCard: { padding: 14, gap: 8 },
+            bubble: { padding: 10, borderRadius: 24, borderBottomLeftRadius: 8, borderWidth: 1, borderColor: LN, borderTopColor: RIM, backgroundColor: 'rgba(255,255,255,0.06)' },
+            mine: { borderBottomLeftRadius: 24, borderBottomRightRadius: 8, backgroundColor: 'rgba(255,255,255,0.14)' },
+            msgPillBody: { paddingHorizontal: 13, paddingVertical: 8, borderRadius: 18, backgroundColor: 'rgba(255,255,255,0.06)', borderWidth: 1, borderColor: LN },
+            msgText: { fontSize: 14, lineHeight: 20 },
+            compWrap: { position: 'absolute', left: 16, right: 16 },
+            comp: { flexDirection: 'row', alignItems: 'center', paddingLeft: 16, paddingRight: 6, paddingVertical: 6, borderRadius: 99 },
+            compIn: { flex: 1, color: '#fff', fontFamily: F, fontSize: 15, paddingVertical: 8 },
+            sendBtn: { width: 42, height: 42, borderRadius: 21, backgroundColor: '#fff', alignItems: 'center', justifyContent: 'center' },
+            personCard: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: 12 },
+            callDialBtn: { width: 42, height: 42, borderRadius: 21, backgroundColor: '#fff', alignItems: 'center', justifyContent: 'center' },
+            logCard: { flexDirection: 'row', alignItems: 'center', gap: 10, padding: 12 },
+            callBanner: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: 12 },
+            callLeft: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+            roundAction: { width: 40, height: 40, borderRadius: 20, borderWidth: 1, borderColor: RIM, backgroundColor: 'rgba(255,255,255,0.1)', alignItems: 'center', justifyContent: 'center' },
+            av: { width: 42, height: 42, borderRadius: 21, backgroundColor: 'rgba(255,255,255,0.12)', borderWidth: 1, borderColor: RIM, alignItems: 'center', justifyContent: 'center' },
+            avT: { fontSize: 16 },
+            profCard: { padding: 24, alignItems: 'center', gap: 10 },
+            settingCard: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: 14 },
+            togglePill: { width: 44, height: 32, borderRadius: 16, borderWidth: 1, borderColor: RIM, backgroundColor: 'rgba(255,255,255,0.08)', alignItems: 'center', justifyContent: 'center' },
+            toggleOn: { backgroundColor: '#fff' },
+            // Bottom Dock: Rectangular pill on left + detached circle on right
+            dockRow: { position: 'absolute', left: 16, right: 16, flexDirection: 'row', alignItems: 'center', gap: 10 },
+            dockPill: { flex: 1, height: 68, borderRadius: 34, overflow: 'hidden', borderWidth: 1, borderColor: LN, borderTopColor: RIM, justifyContent: 'center' },
+            dockInner: { flexDirection: 'row', height: 66, paddingHorizontal: 6, paddingVertical: 6 },
+            activeHighlight: { position: 'absolute', left: 6, top: 6, height: 54, borderRadius: 27, backgroundColor: 'rgba(255,255,255,0.16)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.32)' },
+            dockItem: { flex: 1, height: 54, alignItems: 'center', justifyContent: 'center', gap: 2 },
+            dockLbl: { color: '#fff', fontFamily: F, fontSize: 10, letterSpacing: 0.4 },
+            dockCircle: { width: 68, height: 68, borderRadius: 34, overflow: 'hidden', borderWidth: 1, borderColor: LN, borderTopColor: RIM, alignItems: 'center', justifyContent: 'center', gap: 2 },
+            dockCircleOn: { borderColor: RIM, backgroundColor: 'rgba(255,255,255,0.16)' },
+          });
+          EOF
+          npx expo prebuild --platform android
+      - name: Build APK
+        run: cd app/android && ./gradlew assembleRelease --no-daemon
+      - name: Publish to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: app/android/app/build/outputs/apk/release/app-release.apk
