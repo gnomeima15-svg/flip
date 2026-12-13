@@ -12,40 +12,49 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
           node-version: 20
-      - uses: actions/setup-java@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
 
-      - name: Scaffold FLIP Expo app with Teflon DNA
+      - name: Create Expo project and install packages
         run: |
-          npx create-expo-app@latest flip-app --template blank --yes
+          npx --yes create-expo-app@latest flip-app --template blank --yes
           cd flip-app
-          npx expo install react-native-safe-area-context @expo/vector-icons @react-native-async-storage/async-storage expo-font expo-blur expo-linear-gradient expo-status-bar @expo-google-fonts/nunito @expo-google-fonts/jetbrains-mono
+          npx --yes expo install react-native-safe-area-context @expo/vector-icons @react-native-async-storage/async-storage expo-font expo-blur expo-linear-gradient expo-status-bar @expo-google-fonts/nunito @expo-google-fonts/jetbrains-mono
 
-      - name: Write FLIP app
+      - name: Configure app.json
         run: |
-          cat <<'EOF' > flip-app/app.json
-          {
-            "expo": {
-              "name": "FLIP",
-              "slug": "flip",
-              "version": "1.0.0",
-              "orientation": "portrait",
-              "userInterfaceStyle": "dark",
-              "backgroundColor": "#000000",
-              "android": {
-                "package": "com.gnomeima15.flip"
+          node -e '
+            const fs = require("fs");
+            const cfg = {
+              expo: {
+                name: "FLIP",
+                slug: "flip",
+                version: "1.0.0",
+                orientation: "portrait",
+                userInterfaceStyle: "dark",
+                backgroundColor: "#000000",
+                android: {
+                  package: "com.gnomeima15.flip"
+                }
               }
-            }
-          }
-          EOF
+            };
+            fs.writeFileSync("flip-app/app.json", JSON.stringify(cfg, null, 2));
+          '
 
-          cat <<'EOF' > flip-app/App.js
+      - name: Write FLIP App.js
+        run: |
+          cat <<'APP_EOF' > flip-app/App.js
           import React, { useState, useEffect, useRef } from 'react';
           import {
             View,
@@ -1310,10 +1319,14 @@ jobs:
               justifyContent: 'center',
             },
           });
-          EOF
-          npx expo prebuild --platform android
+          APP_EOF
 
-      - name: Lock APK to arm64-v8a only
+      - name: Prebuild Android native project
+        run: |
+          cd flip-app
+          npx --yes expo prebuild --platform android --no-install
+
+      - name: Filter Android build to arm64-v8a
         run: |
           node -e '
             const fs = require("fs");
@@ -1322,16 +1335,24 @@ jobs:
             g = g.replace(/abiFilters[^\n]*\n?/g, "");
             g = g.replace(
               /defaultConfig\s*\{/,
-              `defaultConfig {\n        ndk { abiFilters "arm64-v8a" }`
+              "defaultConfig {\n        ndk { abiFilters \"arm64-v8a\" }"
             );
             fs.writeFileSync(p, g);
-            console.log(fs.readFileSync(p, "utf8").match(/defaultConfig[\s\S]*?\n    \}/)?.[0] || "");
           '
 
-      - name: Build APK
-        run: cd flip-app/android && ./gradlew assembleRelease --no-daemon
+      - name: Assemble release APK
+        run: |
+          cd flip-app/android
+          ./gradlew assembleRelease --no-daemon
 
-      - name: Publish to Releases
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release
+          path: flip-app/android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+
+      - name: Publish release APK
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
