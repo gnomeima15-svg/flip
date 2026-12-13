@@ -17,8 +17,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "20"
-          cache: "npm"
-          cache-dependency-path: package-lock.json
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -161,7 +159,7 @@ jobs:
                 }
                 return Buffer.concat([sig, chunk("IHDR", ihdr), chunk("IDAT", idat), chunk("IEND", Buffer.alloc(0))]);
               }
-              fs.writeFileSync("flip-app/assets/icon.png", makePng(512, 512));
+              fs.writeFileSync("flip-app/assets/icon.png", makePng(1024, 1024));
             '
           fi
           cp flip-app/assets/icon.png flip-app/assets/adaptive-icon.png
@@ -450,6 +448,12 @@ jobs:
               };
             }, []);
 
+            const handleSignOut = () => {
+              setSession(null);
+              setSelectedPeer(null);
+              setLastSyncAt("");
+            };
+
             const loadPitData = async (currentSession, chosenCustomName = "") => {
               const token = currentSession?.access_token;
               const user = currentSession?.user;
@@ -513,7 +517,6 @@ jobs:
                   sbRest("call_logs?select=*&order=created_at.desc&limit=50", token),
                 ]);
 
-                // Client-side filtering on the flat pit by user.id key and item kind
                 const incomingPits = Array.isArray(pitRows) ? pitRows : [];
                 const mergedPit = lastSyncAt
                   ? [...messages, ...incomingPits].filter(
@@ -719,6 +722,17 @@ jobs:
               setPeople(nextPeople);
               setFollowRequests(nextReqs);
               setSelectedPeer(peerObj);
+
+              await saveCache({
+                profile,
+                prefs,
+                people: nextPeople,
+                followRequests: nextReqs,
+                messages,
+                statuses,
+                calls,
+                lastSyncAt,
+              });
 
               try {
                 await sbRest("messages", session.access_token, "POST", {
@@ -1458,7 +1472,7 @@ jobs:
                           <Ionicons name="refresh" size={18} color="#f8fafc" />
                         </SpringButton>
                         <SpringButton
-                          onPress={() => setSession(null)}
+                          onPress={handleSignOut}
                           style={styles.iconCircle}
                         >
                           <Ionicons name="log-out-outline" size={18} color="#f8fafc" />
